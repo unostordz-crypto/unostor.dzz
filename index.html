@@ -594,7 +594,7 @@ footer a:hover i{transform:translateY(-5px) scale(1.3) rotate(-8deg)}
                 .order('created_at', { ascending: false });
             if (error) {
                 console.error('Supabase products error:', error.message);
-                showToast('تعذر تحميل المنتجات الجديدة. تحقق من صلاحيات القراءة (RLS) في Supabase.');
+                showToast('تعذر تحميل المنتجات من قاعدة البيانات. افتح Console لمعرفة الخطأ، وتحقق من RLS واسم جدول products.');
                 return;
             }
             const adminProducts = (data || []).map(p => ({
@@ -609,7 +609,6 @@ footer a:hover i{transform:translateY(-5px) scale(1.3) rotate(-8deg)}
                 fallbackSvg: '',
                 soldOut: Number(p.stock ?? 0) <= 0
             }));
-            const staticIds = new Set(PRODUCTS.map(p => String(p.id)));
             PRODUCTS = [...PRODUCTS.filter(p => !adminProducts.some(a => a.id === String(p.id))), ...adminProducts];
             const dynamicCategories = [...new Set(adminProducts.map(p => p.category).filter(Boolean))];
             dynamicCategories.forEach(c => { if (!CATEGORIES.includes(c)) CATEGORIES.push(c); });
@@ -964,49 +963,97 @@ footer a:hover i{transform:translateY(-5px) scale(1.3) rotate(-8deg)}
             document.getElementById('co-grand-total').innerText = `${grandTotal} DA`;
         }
 
-        // Handle Order Submission
-        function handleOrderSubmit(e) {
+        // Handle Order Submission: save the order in Supabase before showing success.
+        async function handleOrderSubmit(e) {
             e.preventDefault();
-            
+
             const submitterButton = e.submitter;
             const submitTarget = submitterButton ? submitterButton.value : 'direct';
-
-            const name = document.getElementById('cust-name').value;
-            const phone = document.getElementById('cust-phone').value;
-            const wilaya = document.getElementById('cust-wilaya').value;
-            const commune = document.getElementById('cust-commune').value;
-            const shippingType = document.querySelector('input[name="shipping_type"]:checked').value;
-            const notes = document.getElementById('cust-notes').value;
-
-            const itemsSubtotal = cart.reduce((sum, i) => sum + (i.price * i.qty), 0);
-            const deliveryFeeText = document.getElementById('co-delivery-fee').innerText;
-            const grandTotalText = document.getElementById('co-grand-total').innerText;
-
-            let itemsListText = cart.map(i => `• ${i.title} (${i.size}) x${i.qty} = ${i.price * i.qty} DA`).join('\n');
-
-            if (submitTarget === 'whatsapp') {
-                const message = `🛍️ *NEW ORDER - UNO STORE DZ*\n\n` +
-                    `*Customer:* ${name}\n` +
-                    `*Phone:* ${phone}\n` +
-                    `*Wilaya:* ${wilaya}\n` +
-                    `*Commune:* ${commune}\n` +
-                    `*Delivery Method:* ${shippingType}\n` +
-                    (notes ? `*Notes:* ${notes}\n\n` : `\n`) +
-                    `*Items Ordered:*\n${itemsListText}\n\n` +
-                    `*Subtotal:* ${itemsSubtotal} DA\n` +
-                    `*Delivery Fee:* ${deliveryFeeText}\n` +
-                    `*Grand Total:* ${grandTotalText}`;
-
-                const encodedMsg = encodeURIComponent(message);
-                // Instagram / WhatsApp contact phone for store
-                const storeWhatsapp = "213550000000";
-                window.open(`https://wa.me/${storeWhatsapp}?text=${encodedMsg}`, '_blank');
+            if (!cart.length) {
+                showToast('السلة فارغة.');
+                return;
             }
 
-            showToast("Order submitted successfully! We will contact you soon.");
-            cart = [];
-            updateCartBadge();
-            closeCheckoutModal();
+            const name = document.getElementById('cust-name').value.trim();
+            const phone = document.getElementById('cust-phone').value.trim();
+            const wilaya = document.getElementById('cust-wilaya').value;
+            const commune = document.getElementById('cust-commune').value.trim();
+            const shippingType = document.querySelector('input[name="shipping_type"]:checked')?.value || 'Home Delivery';
+            const notes = document.getElementById('cust-notes').value.trim();
+
+            const itemsSubtotal = cart.reduce((sum, i) => sum + (Number(i.price) * i.qty), 0);
+            const deliveryFee = Number((document.getElementById('co-delivery-fee').innerText || '').replace(/[^\d]/g, '')) || 0;
+            const grandTotal = itemsSubtotal + deliveryFee;
+            const itemsListText = cart.map(i => `• ${i.title} (${i.size}) x${i.qty} = ${i.price * i.qty} DA`).join('\n');
+
+            const buttons = Array.from(document.querySelectorAll('#checkout-form button[type="submit"]'));
+            buttons.forEach(b => b.disabled = true);
+
+            try {
+                const orderRow = {
+                    customer_name: name,
+                    phone,
+                    wilaya,
+                    commune,
+                    delivery_type: shippingType,
+                    address: notes,
+                    notes,
+                    total: grandTotal,
+                    status: 'new'
+                };
+
+                const { data: savedOrder, error: orderError } = await storeDb
+                    .from('orders')
+                    .insert(orderRow)
+                    .select('id')
+                    .single();
+
+                if (orderError) throw orderError;
+
+                const orderItems = cart.map(item => ({
+                    order_id: savedOrder.id,
+                    product_name: item.title,
+                    quantity: item.qty,
+                    unit_price: Number(item.price)
+                }));
+
+                const { error: itemsError } = await storeDb.from('order_items').insert(orderItems);
+                if (itemsError) {
+                    console.error('Order saved, but order_items insert failed:', itemsError.message);
+                    showToast('تم حفظ الطلب، لكن تعذر حفظ تفاصيل المنتجات. راجع order_items وRLS.');
+                    return;
+                }
+
+                if (submitTarget === 'whatsapp') {
+                    const message = `🛍️ *NEW ORDER - UNO STORE DZ*\n\n` +
+                        `*Order:* #${savedOrder.id}\n` +
+                        `*Customer:* ${name}\n` +
+                        `*Phone:* ${phone}\n` +
+                        `*Wilaya:* ${wilaya}\n` +
+                        `*Commune:* ${commune}\n` +
+                        `*Delivery Method:* ${shippingType}\n` +
+                        (notes ? `*Notes:* ${notes}\n\n` : `\n`) +
+                        `*Items Ordered:*\n${itemsListText}\n\n` +
+                        `*Subtotal:* ${itemsSubtotal} DA\n` +
+                        `*Delivery Fee:* ${deliveryFee} DA\n` +
+                        `*Grand Total:* ${grandTotal} DA`;
+
+                    const storeWhatsapp = "213550000000";
+                    window.open(`https://wa.me/${storeWhatsapp}?text=${encodeURIComponent(message)}`, '_blank');
+                }
+
+                showToast('تم تسجيل طلبك بنجاح! سنتصل بك قريباً.');
+                cart = [];
+                updateCartBadge();
+                renderCartItems();
+                closeCheckoutModal();
+                document.getElementById('checkout-form').reset();
+            } catch (error) {
+                console.error('Order submission failed:', error);
+                showToast(`تعذر تسجيل الطلب: ${error.message || 'تحقق من اتصال Supabase وصلاحيات RLS.'}`);
+            } finally {
+                buttons.forEach(b => b.disabled = false);
+            }
         }
 
         // Notification Toast
